@@ -63,7 +63,7 @@ def _generate_single_switch_ar_batch(
     # Generate AR dynamics with regime-switching coefficients
     eps = _scale_noise(rng, B, total, sigmas, states)
     bi = np.arange(B)
-    y = np.zeros((B, total), dtype=np.float32)
+    y = np.zeros((B, total), dtype=np.float64)  # float64 avoids overflow in AR recursion
     p = ar_order
     for t in range(p, total):
         ar_t = ar[bi, states[:, t], :]      # (B, p) — regime-appropriate coefficients
