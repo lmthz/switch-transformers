@@ -103,12 +103,21 @@ class PoolDetectionDataset(Dataset):
                    the per-dataset default of 0.5, since the pool series are longer)
     """
 
-    def __init__(self, pool_path: str, context_len: int, alpha: float = 0.15):
+    def __init__(
+        self,
+        pool_path: str,
+        context_len: int,
+        alpha: float = 0.15,
+        label_mode: str = "soft",
+        binary_window: int = 15,
+    ):
         data = np.load(pool_path)
         self._series = data["series"]                            # (N, T) float32
         self._tau    = data["switch_times"].astype(np.int64)    # (N,)
         self.L = context_len
         self.alpha = alpha
+        self.label_mode = label_mode
+        self.binary_window = binary_window
 
         self.N, self.T = self._series.shape
         self._wpb = self.T - self.L  # windows per series (target t in [L, T))
@@ -126,7 +135,11 @@ class PoolDetectionDataset(Dataset):
         ctx = self._series[s, t - self.L : t]   # (L,) float32
         tgt = float(self._series[s, t])
 
-        det = 0.0 if t <= tau else math.exp(-self.alpha * (t - tau))
+        dt = t - tau
+        if self.label_mode == "binary":
+            det = 1.0 if 0 < dt <= self.binary_window else 0.0
+        else:
+            det = 0.0 if dt <= 0 else math.exp(-self.alpha * dt)
 
         x = torch.from_numpy(ctx.copy()).unsqueeze(-1)       # (L, 1)
         y = torch.tensor([tgt], dtype=torch.float32)          # (1,)

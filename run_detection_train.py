@@ -287,6 +287,8 @@ def train_on_pool(
     split_k: int = 8,
     det_weight: float = DET_WEIGHT,
     alpha: float = 0.15,
+    label_mode: str = "soft",
+    binary_window: int = 15,
 ) -> None:
     """
     Train a single global ComparisonDetectionTransformer on the switch pool.
@@ -303,9 +305,12 @@ def train_on_pool(
         return
 
     print(f"[pool] Loading pool from {pool_path} ...")
-    dataset = PoolDetectionDataset(pool_path, context_len=context_len, alpha=alpha)
+    dataset = PoolDetectionDataset(
+        pool_path, context_len=context_len, alpha=alpha,
+        label_mode=label_mode, binary_window=binary_window,
+    )
     print(f"[pool] {dataset.N:,} series × {dataset._wpb} windows = "
-          f"{len(dataset):,} total items")
+          f"{len(dataset):,} total items  label_mode={label_mode}")
 
     loader = DataLoader(
         dataset, batch_size=batch_size, shuffle=True, drop_last=True, num_workers=0,
@@ -315,7 +320,8 @@ def train_on_pool(
                                n_heads=n_heads, n_layers=n_layers, dropout=dropout)
     model = ComparisonDetectionTransformer(cfg, split_k=split_k).to(device)
     opt   = torch.optim.AdamW(model.parameters(), lr=lr)
-    loss_fn = nn.MSELoss()
+    mse_fn = nn.MSELoss()
+    bce_fn = nn.BCELoss()
 
     start_step = 0
     if os.path.exists(ckpt_path):
@@ -345,9 +351,12 @@ def train_on_pool(
         pred, score = model.forward_detection(x)
         score_sig   = torch.sigmoid(score).squeeze(-1)             # (B,)
 
-        loss_det = loss_fn(score_sig, det)
+        if label_mode == "binary":
+            loss_det = bce_fn(score_sig, det)
+        else:
+            loss_det = mse_fn(score_sig, det)
         if variant == "multitask":
-            loss_pred = loss_fn(pred, y_seq)
+            loss_pred = mse_fn(pred, y_seq)
             loss = loss_pred + det_weight * loss_det
         else:
             loss = loss_det
@@ -364,13 +373,15 @@ def train_on_pool(
             _save_checkpoint(ckpt_path, model, opt, step + 1, float("inf"))
 
     torch.save({
-        "model_state": model.state_dict(),
-        "cfg":         cfg.__dict__,
-        "split_k":     split_k,
-        "variant":     variant,
-        "alpha":       alpha,
-        "pool_path":   pool_path,
-        "steps":       steps,
+        "model_state":   model.state_dict(),
+        "cfg":           cfg.__dict__,
+        "split_k":       split_k,
+        "variant":       variant,
+        "alpha":         alpha,
+        "label_mode":    label_mode,
+        "binary_window": binary_window,
+        "pool_path":     pool_path,
+        "steps":         steps,
     }, final_path)
 
     if os.path.exists(ckpt_path):
@@ -413,11 +424,16 @@ def main():
     ap.add_argument("--dropout",     type=float, default=0.1)
     ap.add_argument("--split_k",     type=int,   default=8,
                     help="Recent window size for comparison head")
-    ap.add_argument("--det_weight",  type=float, default=DET_WEIGHT,
+    ap.add_argument("--det_weight",    type=float, default=DET_WEIGHT,
                     help="Detection loss weight in multitask variant")
-    ap.add_argument("--alpha",       type=float, default=ALPHA,
+    ap.add_argument("--alpha",         type=float, default=ALPHA,
                     help="Soft label decay rate")
-    ap.add_argument("--seed",        type=int,   default=42)
+    ap.add_argument("--label_mode",    type=str,   default="soft",
+                    choices=["soft", "binary"],
+                    help="soft: exp-decay labels; binary: 1 for first --binary_window steps after switch")
+    ap.add_argument("--binary_window", type=int,   default=15,
+                    help="Steps after switch labelled 1 in binary mode")
+    ap.add_argument("--seed",          type=int,   default=42)
     ap.add_argument("--device",      type=str,   default="cuda")
 
     args = ap.parse_args()
@@ -454,6 +470,8 @@ def main():
             split_k=args.split_k,
             det_weight=args.det_weight,
             alpha=args.alpha,
+            label_mode=args.label_mode,
+            binary_window=args.binary_window,
         )
     elif args.all_datasets:
         datasets = DATASETS
