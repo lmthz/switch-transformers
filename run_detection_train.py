@@ -289,6 +289,7 @@ def train_on_pool(
     alpha: float = 0.15,
     label_mode: str = "soft",
     binary_window: int = 15,
+    pos_weight: float = 1.0,
 ) -> None:
     """
     Train a single global ComparisonDetectionTransformer on the switch pool.
@@ -321,7 +322,8 @@ def train_on_pool(
     model = ComparisonDetectionTransformer(cfg, split_k=split_k).to(device)
     opt   = torch.optim.AdamW(model.parameters(), lr=lr)
     mse_fn = nn.MSELoss()
-    bce_fn = nn.BCELoss()
+    pw = torch.tensor([pos_weight], dtype=torch.float32, device=device)
+    bce_fn = nn.BCEWithLogitsLoss(pos_weight=pw)
 
     start_step = 0
     if os.path.exists(ckpt_path):
@@ -352,7 +354,7 @@ def train_on_pool(
         score_sig   = torch.sigmoid(score).squeeze(-1)             # (B,)
 
         if label_mode == "binary":
-            loss_det = bce_fn(score_sig, det)
+            loss_det = bce_fn(score.squeeze(-1), det)  # BCEWithLogitsLoss takes raw logit
         else:
             loss_det = mse_fn(score_sig, det)
         if variant == "multitask":
@@ -380,6 +382,7 @@ def train_on_pool(
         "alpha":         alpha,
         "label_mode":    label_mode,
         "binary_window": binary_window,
+        "pos_weight":    pos_weight,
         "pool_path":     pool_path,
         "steps":         steps,
     }, final_path)
@@ -433,6 +436,8 @@ def main():
                     help="soft: exp-decay labels; binary: 1 for first --binary_window steps after switch")
     ap.add_argument("--binary_window", type=int,   default=15,
                     help="Steps after switch labelled 1 in binary mode")
+    ap.add_argument("--pos_weight",    type=float, default=1.0,
+                    help="BCE pos_weight for binary mode — set to ~(neg/pos) to rebalance classes")
     ap.add_argument("--seed",          type=int,   default=42)
     ap.add_argument("--device",      type=str,   default="cuda")
 
@@ -472,6 +477,7 @@ def main():
             alpha=args.alpha,
             label_mode=args.label_mode,
             binary_window=args.binary_window,
+            pos_weight=args.pos_weight,
         )
     elif args.all_datasets:
         datasets = DATASETS
