@@ -34,10 +34,14 @@ def _generate_single_switch_ar_batch(
     ar_coeff_scale: float,
     sigma_lo: float,
     sigma_hi: float,
+    tau_mode: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Generate B single-switch AR(ar_order) series (K=2 regimes).
-    Switch time is uniform in [total//3, 2*total//3).
+
+    tau_mode:
+        "uniform"      — switch at any position in [1, total)
+        "middle_third" — switch in [total//3, 2*total//3)
 
     Returns
     -------
@@ -53,7 +57,10 @@ def _generate_single_switch_ar_batch(
     sigmas = rng.uniform(sigma_lo, sigma_hi, size=(B, k))
 
     # Switch times within the full (burn_in-included) timeline
-    tau_full = rng.integers(total // 3, 2 * total // 3, size=B)
+    if tau_mode == "middle_third":
+        tau_full = rng.integers(total // 3, 2 * total // 3, size=B)
+    else:
+        tau_full = rng.integers(1, total, size=B)
 
     # Build states array: 0 before switch, 1 from switch onward
     states = np.zeros((B, total), dtype=int)
@@ -90,6 +97,7 @@ def generate_pool(
     seed: int,
     out_path: str,
     chunk_size: int = 512,
+    tau_mode: str = "uniform",
 ) -> None:
     rng = np.random.default_rng(seed)
     usable_len = series_len - burn_in  # wait — series_len already IS the usable length
@@ -111,6 +119,7 @@ def generate_pool(
             y, tau = _generate_single_switch_ar_batch(
                 rng, this_chunk, series_len, burn_in,
                 ar_order, ar_coeff_scale, sigma_lo, sigma_hi,
+                tau_mode=tau_mode,
             )
             valid = (
                 np.isfinite(y).all(axis=1) &
@@ -173,6 +182,10 @@ def main():
     ap.add_argument("--seed",           type=int,   default=42)
     ap.add_argument("--out",            type=str,   default="switch_pool.npz")
     ap.add_argument("--chunk_size",     type=int,   default=512)
+    ap.add_argument("--tau_mode",       type=str,   default="uniform",
+                    choices=["uniform", "middle_third"],
+                    help="uniform: switch anywhere in series; "
+                         "middle_third: switch in [T/3, 2T/3) (original behaviour)")
     args = ap.parse_args()
 
     generate_pool(
@@ -186,6 +199,7 @@ def main():
         seed=args.seed,
         out_path=args.out,
         chunk_size=args.chunk_size,
+        tau_mode=args.tau_mode,
     )
 
 

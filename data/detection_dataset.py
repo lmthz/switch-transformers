@@ -147,6 +147,66 @@ class PoolDetectionDataset(Dataset):
         return x, y, d
 
 
+class SequencePoolDataset(Dataset):
+    """
+    Dataset for sequence-level detection training (per-step BCE supervision).
+
+    Each item is either:
+      - The full series (if context_len == series_len): one item per series,
+        returns (T, 1) input and (T,) per-step labels.
+      - A sliding window (if context_len < series_len): many items per series,
+        returns (context_len, 1) input and (context_len,) per-step labels.
+
+    Labels at step t: d_t = exp(-alpha * (t - tau)) if t > tau else 0.
+    For windowed mode, t is the absolute position within the series.
+
+    Parameters
+    ----------
+    pool_path    : path to pool NPZ (keys: series (N,T), switch_times (N,))
+    context_len  : length of each training sequence (<=T).
+                   Use T (series length) for full-sequence mode.
+    alpha        : soft-label decay rate (default 0.3)
+    """
+
+    def __init__(self, pool_path: str, context_len: int, alpha: float = 0.3):
+        data = np.load(pool_path)
+        self._series = data["series"]                         # (N, T) float32
+        self._tau    = data["switch_times"].astype(np.int64) # (N,)
+        self.N, self.T = self._series.shape
+        self.L     = context_len
+        self.alpha = alpha
+
+        if self.L > self.T:
+            raise ValueError(f"context_len={self.L} > series_len={self.T}")
+
+        self._full = (self.L == self.T)
+        self._wpb  = 1 if self._full else (self.T - self.L)  # items per series
+
+    def __len__(self) -> int:
+        return self.N * self._wpb
+
+    def __getitem__(self, i: int):
+        if self._full:
+            s   = i
+            t0  = 0
+        else:
+            s   = i // self._wpb
+            w   = i  % self._wpb          # window index: target ends at t0+L
+            t0  = w                       # window covers [t0, t0+L)
+
+        series = self._series[s]          # (T,)
+        tau    = int(self._tau[s])
+
+        # Absolute positions in this window: t0, t0+1, ..., t0+L-1
+        t_abs = np.arange(t0, t0 + self.L, dtype=np.float32)
+        dt    = t_abs - tau
+        labels = np.where(dt > 0, np.exp(-self.alpha * dt), 0.0).astype(np.float32)
+
+        x = torch.from_numpy(series[t0 : t0 + self.L].copy()).unsqueeze(-1)  # (L, 1)
+        d = torch.from_numpy(labels)                                           # (L,)
+        return x, d
+
+
 def make_detection_datasets(
     npz_path: str,
     context_len: int,

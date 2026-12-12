@@ -42,7 +42,7 @@ from adaptation.cusum import cusum_on_raw, cusum_fire_times
 from adaptation.bocpd import bocpd_score_series
 from data.detection_dataset import make_detection_datasets
 from models.transformer_forecaster import CausalTransformerForecaster, TransformerConfig
-from models.detection_transformer import ComparisonDetectionTransformer
+from models.detection_transformer import ComparisonDetectionTransformer, SequenceDetectionTransformer
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -60,7 +60,7 @@ DATASETS = [
 ]
 
 ALL_METHODS = ["cusum", "bocpd", "probe", "det_only", "multitask", "transformer_bocpd",
-               "pool_detector"]
+               "pool_detector", "seq_detector"]
 
 # Threshold sweep grids (different scales for different method families)
 # Neural/probe methods output sigmoid in [0,1]
@@ -274,6 +274,46 @@ def scores_comparison_transformer(
     return scores
 
 
+def scores_sequence_transformer(
+    y_val: np.ndarray,
+    ckpt_path: str,
+    device,
+) -> np.ndarray | None:
+    """
+    Return per-step detection score from a SequenceDetectionTransformer.
+
+    Slides a window of length context_len (read from checkpoint) across y_val.
+    At each step t, runs y_val[t-L:t] through the model and takes the score at
+    the last position (index L-1), which uses data y[t-L],...,y[t-1].
+    Stores result in scores[t] for t in [context_len, T).
+
+    Checkpoint must have been saved by train_on_pool_seq — it stores
+    'context_len' and 'cfg' needed to reconstruct the model.
+    """
+    if not os.path.exists(ckpt_path):
+        return None
+
+    ckpt        = torch.load(ckpt_path, map_location=device)
+    cfg         = TransformerConfig(**ckpt["cfg"])
+    context_len = ckpt.get("context_len", cfg.context_len)
+    model       = SequenceDetectionTransformer(cfg).to(device)
+    model.load_state_dict(ckpt["model_state"])
+    model.eval()
+
+    T      = len(y_val)
+    scores = np.zeros(T, dtype=np.float64)
+
+    with torch.no_grad():
+        for t in range(context_len, T):
+            ctx = y_val[t - context_len : t].reshape(1, -1, 1)
+            x   = torch.tensor(ctx, dtype=torch.float32, device=device)
+            # detection_score returns (B, L, 1); take last position
+            s   = model.detection_score(x)   # (1, L, 1)
+            scores[t] = float(s[0, -1, 0].cpu())
+
+    return scores
+
+
 # ── Metric rows from a score array ────────────────────────────────────────────
 
 def rows_from_scores(
@@ -335,6 +375,7 @@ def eval_dataset(
     cusum_drift: float = 0.5,
     bocpd_lambda: float = 100.0,
     pool_ckpt_path: str = "",
+    seq_ckpt_path: str = "",
 ) -> List[Dict[str, Any]]:
     npz_path = str(Path(data_dir) / f"{dataset}_r{instance}.npz")
     if not os.path.exists(npz_path):
@@ -397,6 +438,13 @@ def eval_dataset(
             )
             thresholds = THRESHOLDS_PROB
 
+        elif method == "seq_detector":
+            if not seq_ckpt_path:
+                print(f"  [skip] {dataset}/seq_detector — no --seq_ckpt provided")
+                continue
+            scores = scores_sequence_transformer(y_val, seq_ckpt_path, device)
+            thresholds = THRESHOLDS_PROB
+
         if scores is None:
             print(f"  [skip] {dataset}/{method} — model/scores not available")
             continue
@@ -441,6 +489,9 @@ def main():
                          "work via strict=False loading)")
     ap.add_argument("--pool_ckpt",          type=str, default="",
                     help="Path to pool_detector_final.pt (single global checkpoint)")
+    ap.add_argument("--seq_ckpt",           type=str, default="",
+                    help="Path to SequenceDetectionTransformer final.pt "
+                         "(e.g. runs/detection_seq512/pool_detector_final.pt)")
 
     ap.add_argument("--context_len",   type=int,   default=64)
     ap.add_argument("--val_frac",      type=float, default=0.3)
@@ -487,6 +538,7 @@ def main():
             cusum_drift=args.cusum_drift,
             bocpd_lambda=args.bocpd_lambda,
             pool_ckpt_path=args.pool_ckpt,
+            seq_ckpt_path=args.seq_ckpt,
         )
 
         all_rows.extend(rows)
