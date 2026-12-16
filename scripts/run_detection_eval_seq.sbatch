@@ -15,18 +15,6 @@ mkdir -p logs
 source /home/lizthorn/miniforge3/etc/profile.d/conda.sh
 conda activate switchgpu
 
-echo "=== Evaluating seq512 detector (context_len=512) ==="
-python run_detection_eval.py \
-    --all_datasets \
-    --methods bocpd cusum seq_detector \
-    --data_dir generated_data \
-    --seq_ckpt runs/detection_seq512/pool_detector_final.pt \
-    --val_frac 0.3 \
-    --cusum_drift 0.5 \
-    --bocpd_lambda 100.0 \
-    --out results_detection_seq512.csv \
-    --device cuda
-
 echo "=== Evaluating seq64 detector (context_len=64, matches classical methods) ==="
 python run_detection_eval.py \
     --all_datasets \
