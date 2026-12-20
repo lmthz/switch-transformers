@@ -395,6 +395,54 @@ def train_on_pool(
 
 # ── Sequence pool training ────────────────────────────────────────────────────
 
+@torch.no_grad()
+def _seq_val_metrics(
+    model: SequenceDetectionTransformer,
+    pool_data: dict,
+    context_len: int,
+    alpha: float,
+    device,
+    n_val: int = 500,
+    near_window: int = 5,
+    far_min: int = 20,
+) -> dict:
+    """
+    Quick validation on n_val held-out pool series (last n_val in pool).
+    Returns mean sigmoid score near τ, far from τ, and their ratio.
+    'Near' = steps 1..near_window after τ.  'Far' = steps far_min+ before τ.
+    """
+    model.eval()
+    series = pool_data["series"][-n_val:]      # (n_val, T)
+    taus   = pool_data["switch_times"][-n_val:].astype(np.int64)
+    T      = series.shape[1]
+
+    near_scores, far_scores = [], []
+
+    for s in range(n_val):
+        tau = int(taus[s])
+        # Score at each step using a sliding window of context_len
+        # Only sample a few representative positions to keep it fast
+        for t in range(context_len, T):
+            if t - tau in range(1, near_window + 1):
+                ctx = series[s, t - context_len : t].reshape(1, -1, 1)
+                x   = torch.tensor(ctx, dtype=torch.float32, device=device)
+                sc  = float(model.detection_score(x)[0, -1, 0].cpu())
+                near_scores.append(sc)
+            elif tau - t >= far_min:
+                ctx = series[s, t - context_len : t].reshape(1, -1, 1)
+                x   = torch.tensor(ctx, dtype=torch.float32, device=device)
+                sc  = float(model.detection_score(x)[0, -1, 0].cpu())
+                far_scores.append(sc)
+
+    model.train()
+    near_mean = float(np.mean(near_scores)) if near_scores else float("nan")
+    far_mean  = float(np.mean(far_scores))  if far_scores  else float("nan")
+    ratio     = (near_mean / far_mean) if far_mean > 1e-9 else float("nan")
+    return {"val/score_near_tau": near_mean,
+            "val/score_background": far_mean,
+            "val/near_bg_ratio": ratio}
+
+
 def train_on_pool_seq(
     pool_path: str,
     ckpt_dir: str,
@@ -410,6 +458,10 @@ def train_on_pool_seq(
     dropout: float = 0.1,
     alpha: float = 0.3,
     pos_weight: float = 60.0,
+    use_wandb: bool = False,
+    wandb_project: str = "switch-detection",
+    run_name: str = "",
+    val_every: int = 2000,
 ) -> None:
     """
     Train SequenceDetectionTransformer with per-step BCE supervision.
@@ -420,6 +472,12 @@ def train_on_pool_seq(
 
     Loss: BCEWithLogitsLoss(pos_weight=pos_weight), mean reduction over all steps.
     No forecasting term.
+
+    Wandb logs:
+      train/loss          — every step
+      val/score_near_tau  — mean sigmoid score 1-5 steps after switch (every val_every steps)
+      val/score_background — mean sigmoid score 20+ steps before switch
+      val/near_bg_ratio   — ratio of above two; should grow as model learns
     """
     final_path = str(Path(ckpt_dir) / "pool_detector_final.pt")
     ckpt_path  = str(Path(ckpt_dir) / "pool_detector_ckpt.pt")
@@ -429,8 +487,9 @@ def train_on_pool_seq(
         return
 
     print(f"[seq] Loading pool from {pool_path} ...")
-    dataset = SequencePoolDataset(pool_path, context_len=context_len, alpha=alpha)
-    mode = "full-sequence" if dataset._full else f"windowed ({context_len}-step)"
+    pool_data = dict(np.load(pool_path))
+    dataset   = SequencePoolDataset(pool_path, context_len=context_len, alpha=alpha)
+    mode      = "full-sequence" if dataset._full else f"windowed ({context_len}-step)"
     print(f"[seq] {dataset.N:,} series  mode={mode}  items={len(dataset):,}  alpha={alpha}")
 
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True,
@@ -443,6 +502,16 @@ def train_on_pool_seq(
 
     pw     = torch.tensor([pos_weight], dtype=torch.float32, device=device)
     bce_fn = nn.BCEWithLogitsLoss(pos_weight=pw)
+
+    if use_wandb:
+        import wandb
+        wandb.init(
+            project=wandb_project,
+            name=run_name or f"seq_L{context_len}_a{alpha}_pw{pos_weight}",
+            config=dict(context_len=context_len, alpha=alpha, pos_weight=pos_weight,
+                        steps=steps, batch_size=batch_size, lr=lr,
+                        d_model=d_model, n_heads=n_heads, n_layers=n_layers),
+        )
 
     start_step = 0
     if os.path.exists(ckpt_path):
@@ -473,8 +542,22 @@ def train_on_pool_seq(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
+        if use_wandb:
+            import wandb
+            wandb.log({"train/loss": loss.item()}, step=step + 1)
+
         if (step + 1) % 500 == 0:
             pbar.set_postfix(loss=f"{loss.item():.4f}")
+
+        if (step + 1) % val_every == 0:
+            vm = _seq_val_metrics(model, pool_data, context_len, alpha, device)
+            pbar.set_postfix(loss=f"{loss.item():.4f}",
+                             near=f"{vm['val/score_near_tau']:.3f}",
+                             bg=f"{vm['val/score_background']:.3f}",
+                             ratio=f"{vm['val/near_bg_ratio']:.1f}")
+            if use_wandb:
+                import wandb
+                wandb.log(vm, step=step + 1)
 
         if (step + 1) % save_every == 0:
             _save_checkpoint(ckpt_path, model, opt, step + 1, float("inf"))
@@ -492,6 +575,10 @@ def train_on_pool_seq(
 
     if os.path.exists(ckpt_path):
         os.remove(ckpt_path)
+
+    if use_wandb:
+        import wandb
+        wandb.finish()
 
     print(f"[seq] Saved to {final_path}")
 
@@ -542,7 +629,14 @@ def main():
     ap.add_argument("--pos_weight",    type=float, default=1.0,
                     help="BCE pos_weight for binary mode — set to ~(neg/pos) to rebalance classes")
     ap.add_argument("--seed",          type=int,   default=42)
-    ap.add_argument("--device",      type=str,   default="cuda")
+    ap.add_argument("--device",        type=str,   default="cuda")
+    ap.add_argument("--wandb",         action="store_true",
+                    help="Enable Weights & Biases logging")
+    ap.add_argument("--wandb_project", type=str,   default="switch-detection")
+    ap.add_argument("--run_name",      type=str,   default="",
+                    help="W&B run name (default: auto from hyperparams)")
+    ap.add_argument("--val_every",     type=int,   default=2000,
+                    help="Steps between validation metric computation")
 
     args = ap.parse_args()
 
@@ -576,6 +670,10 @@ def main():
                 dropout=args.dropout,
                 alpha=args.alpha,
                 pos_weight=args.pos_weight,
+                use_wandb=args.wandb,
+                wandb_project=args.wandb_project,
+                run_name=args.run_name,
+                val_every=args.val_every,
             )
         else:
             # Pool training: one global ComparisonDetectionTransformer on the switch pool
